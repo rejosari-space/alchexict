@@ -1,0 +1,274 @@
+//@version=5
+indicator("ALCHEMIST ICT MTF POI + Liquidity + IDM", shorttitle="ALCHEMIST_ICT_MTF", overlay=true, max_lines_count=400, max_labels_count=400)
+
+////////////////////////////////////////
+// Inputs
+////////////////////////////////////////
+pivotLeft = input.int(3, "Structure pivot left", minval=1)
+pivotRight = input.int(5, "Structure pivot right", minval=1)
+structureAtrMult = input.float(1.0, "Structure displacement ATR", minval=0.1, step=0.1)
+liquidityTolerancePct = input.float(0.3, "Liquidity tolerance (%)", minval=0.05, step=0.05)
+sweepReclaimBars = input.int(2, "Sweep reclaim window (bars)", minval=1)
+idmWindow = input.int(20, "IDM gate window (bars)", minval=1)
+poiZoneWidth = input.int(5, "POI zone width (bars)", minval=1)
+showMergedLabel = input.bool(true, "Show merged context label")
+plotTargets = input.bool(true, "Plot target projection")
+labelOffsetBars = input.int(2, "Label offset bars", minval=0)
+budgetSafeLabels = input.bool(true, "Budget-safe merged label")
+
+const float SCORE_MAX_CAP = 90.0
+const float SCORE_MIN_CAP = 30.0
+const float SCORE_STRUCTURE_CAP = 25.0
+const float SCORE_LIQUIDITY_CAP = 25.0
+const float SCORE_IDM_CAP = 18.0
+const float SCORE_POI_CAP = 15.0
+const float SCORE_HTF_CAP = 10.0
+
+////////////////////////////////////////
+// Structure (Swing / BOS / CHOCH)
+////////////////////////////////////////
+pivotHigh = ta.pivothigh(high, pivotLeft, pivotRight)
+pivotLow = ta.pivotlow(low, pivotLeft, pivotRight)
+isConfirmedBar = barstate.isconfirmed
+
+var float structHigh = na
+var float structLow = na
+if not na(pivotHigh)
+    structHigh := pivotHigh
+if not na(pivotLow)
+    structLow := pivotLow
+
+float prevStructHigh = structHigh[1]
+float prevStructLow = structLow[1]
+
+bool bullishBOS = isConfirmedBar and not na(prevStructHigh) and close > prevStructHigh
+bool bearishBOS = isConfirmedBar and not na(prevStructLow) and close < prevStructLow
+
+var string bias = "neutral"
+bool chochBull = bullishBOS and bias == "bear"
+bool chochBear = bearishBOS and bias == "bull"
+if chochBull or bullishBOS
+    bias := "bull"
+else if chochBear or bearishBOS
+    bias := "bear"
+
+string structureState = chochBull ? "CHOCH Bull" : chochBear ? "CHOCH Bear" : bullishBOS ? "BOS Bull" : bearishBOS ? "BOS Bear" : "Holding"
+
+float atr = ta.atr(21)
+float structureDisplacement = atr * structureAtrMult
+
+////////////////////////////////////////
+// Liquidity Pools + Sweeps
+////////////////////////////////////////
+float highTolerance = math.max(high, high[1]) * (liquidityTolerancePct / 100)
+float lowTolerance = math.min(low, low[1]) * (liquidityTolerancePct / 100)
+
+bool highPool = not na(high[1]) and math.abs(high - high[1]) <= highTolerance and high >= high[1]
+bool lowPool = not na(low[1]) and math.abs(low - low[1]) <= lowTolerance and low <= low[1]
+
+var float poolHighPrice = na
+var int poolHighBar = na
+var float poolLowPrice = na
+var int poolLowBar = na
+if highPool
+    poolHighPrice := high
+    poolHighBar := bar_index
+if lowPool
+    poolLowPrice := low
+    poolLowBar := bar_index
+
+bool highSweep = isConfirmedBar and not na(poolHighPrice) and not na(poolHighBar) and high > poolHighPrice and close < poolHighPrice and close[1] > poolHighPrice and (bar_index - poolHighBar) <= sweepReclaimBars
+bool lowSweep = isConfirmedBar and not na(poolLowPrice) and not na(poolLowBar) and low < poolLowPrice and close > poolLowPrice and close[1] < poolLowPrice and (bar_index - poolLowBar) <= sweepReclaimBars
+bool liquiditySweep = highSweep or lowSweep
+
+var int lastSweepBar = na
+var string lastSweepType = "none"
+var float lastSweepLevel = na
+if liquiditySweep
+    lastSweepBar := bar_index
+    lastSweepType := highSweep ? "high" : "low"
+    lastSweepLevel := highSweep ? poolHighPrice : poolLowPrice
+
+bool liquidityPoolActive = not na(poolHighPrice) or not na(poolLowPrice)
+bool liquidityQualified = not na(lastSweepBar) and (bar_index - lastSweepBar) <= sweepReclaimBars
+
+////////////////////////////////////////
+// IDM Gate
+////////////////////////////////////////
+bool idmUnlocked = not na(lastSweepBar) and (bar_index - lastSweepBar) <= idmWindow
+bool tradeAllowedAfterIDM = idmUnlocked and bias != "neutral"
+string idmState = idmUnlocked ? "IDM Open" : "IDM Waiting"
+
+////////////////////////////////////////
+// HTF Key Levels (H4 / D1 closed bars)
+////////////////////////////////////////
+f_closed(_tf, _src) => request.security(syminfo.tickerid, _tf, _src[1], lookahead=barmerge.lookahead_off)
+f_closedBias(_tf) => request.security(syminfo.tickerid, _tf, close[1] > open[1] ? 1 : close[1] < open[1] ? -1 : 0, lookahead=barmerge.lookahead_off)
+float h4High = f_closed("240", high)
+float h4Low = f_closed("240", low)
+float h4Close = f_closed("240", close)
+float h4Open = f_closed("240", open)
+float d1High = f_closed("D", high)
+float d1Low = f_closed("D", low)
+float d1Close = f_closed("D", close)
+float d1Open = f_closed("D", open)
+
+bool htfBullBias = d1Close > d1Open and h4Close > h4Open
+bool htfBearBias = d1Close < d1Open and h4Close < h4Open
+
+int ltfClosedBias = isConfirmedBar ? (close > open ? 1 : close < open ? -1 : 0) : 0
+int h4ClosedBias = f_closedBias("240")
+int d1ClosedBias = f_closedBias("D")
+int mtfLadderBias = ltfClosedBias == h4ClosedBias and ltfClosedBias == d1ClosedBias ? ltfClosedBias : 0
+bool mtfLadderValid = mtfLadderBias != 0
+bool closedBarHtfLtfAligned = (bias == "bull" and h4ClosedBias == 1 and d1ClosedBias == 1 and ltfClosedBias == 1) or (bias == "bear" and h4ClosedBias == -1 and d1ClosedBias == -1 and ltfClosedBias == -1)
+
+////////////////////////////////////////
+// POI / Order Block + Validity Filter
+////////////////////////////////////////
+var float obUpper = na
+var float obLower = na
+var int obBar = na
+if bullishBOS
+    obUpper := high[1]
+    obLower := close[1]
+    obBar := bar_index - 1
+else if bearishBOS
+    obUpper := close[1]
+    obLower := low[1]
+    obBar := bar_index - 1
+
+bool obHasSweep = not na(lastSweepBar) and not na(obBar) and lastSweepBar < obBar
+bool obValid = not na(obUpper) and not na(obLower) and obHasSweep
+bool obInvalidNoSweep = not na(obUpper) and not na(obLower) and not obHasSweep
+
+float crtHigh = ta.highest(high, poiZoneWidth)
+float crtLow = ta.lowest(low, poiZoneWidth)
+float crtCe = (crtHigh + crtLow) / 2
+float crtOpenClose = (open + close) / 2
+float sessionCe = (high + low) / 2
+
+////////////////////////////////////////
+// RBS / SBR Flip Detection
+////////////////////////////////////////
+bool rbsFlip = bias == "bear" and not na(prevStructHigh) and close > prevStructHigh and low <= prevStructHigh
+bool sbrFlip = bias == "bull" and not na(prevStructLow) and close < prevStructLow and high >= prevStructLow
+
+bool hardHtfConflict = (bias == "bull" and htfBearBias) or (bias == "bear" and htfBullBias)
+bool hardLadderConflict = not mtfLadderValid
+bool hardRoleConflict = (bias == "bull" and rbsFlip) or (bias == "bear" and sbrFlip)
+bool hardConflictSuppression = hardHtfConflict or hardLadderConflict or hardRoleConflict
+
+bool poiArmed = obValid and mtfLadderValid and closedBarHtfLtfAligned and liquidityQualified and tradeAllowedAfterIDM and not hardConflictSuppression
+bool poiTriggered = poiArmed and ((bias == "bull" and not na(obUpper) and close >= obUpper) or (bias == "bear" and not na(obLower) and close <= obLower))
+
+var int poiState = 0
+poiState := bias != "neutral" ? 1 : 0
+if liquidityQualified
+    poiState := math.max(poiState, 2)
+if idmUnlocked
+    poiState := math.max(poiState, 3)
+if poiArmed
+    poiState := math.max(poiState, 4)
+if poiTriggered
+    poiState := math.max(poiState, 5)
+string poiStateLabel = poiState == 5 ? "Triggered" : poiState == 4 ? "POIArmed" : poiState == 3 ? "IDMUnlocked" : poiState == 2 ? "LiquidityQualified" : poiState == 1 ? "BiasSet" : "Idle"
+
+////////////////////////////////////////
+// Confluence Score (bounded)
+////////////////////////////////////////
+float scoreStructureRaw = chochBull or chochBear ? SCORE_STRUCTURE_CAP : bullishBOS or bearishBOS ? 15 : 8
+float scoreLiquidityRaw = liquiditySweep ? SCORE_LIQUIDITY_CAP : liquidityPoolActive ? 10 : 3
+float scoreIDMRaw = idmUnlocked ? SCORE_IDM_CAP : 6
+float scorePOIRaw = poiArmed ? SCORE_POI_CAP : obValid ? 10 : obInvalidNoSweep ? 5 : 8
+float scoreHTFRaw = closedBarHtfLtfAligned ? SCORE_HTF_CAP : 2
+
+float scoreStructure = math.min(scoreStructureRaw, SCORE_STRUCTURE_CAP)
+float scoreLiquidity = math.min(scoreLiquidityRaw, SCORE_LIQUIDITY_CAP)
+float scoreIDM = math.min(scoreIDMRaw, SCORE_IDM_CAP)
+float scorePOI = math.min(scorePOIRaw, SCORE_POI_CAP)
+float scoreHTF = math.min(scoreHTFRaw, SCORE_HTF_CAP)
+
+float rawConfluenceScore = scoreStructure + scoreLiquidity + scoreIDM + scorePOI + scoreHTF
+float confluenceScore = math.max(SCORE_MIN_CAP, math.min(SCORE_MAX_CAP, rawConfluenceScore))
+if hardConflictSuppression
+    confluenceScore := math.min(confluenceScore, 49)
+string confidenceBand = confluenceScore >= 70 ? "High" : confluenceScore >= 50 ? "Medium" : "Low"
+
+////////////////////////////////////////
+// Target Projection
+////////////////////////////////////////
+f_preferOppositePool(_isBull) =>
+    float oppositePrice = _isBull ? poolHighPrice : poolLowPrice
+    float sameSidePrice = _isBull ? poolLowPrice : poolHighPrice
+    if not na(oppositePrice)
+        oppositePrice
+    else if not na(sameSidePrice)
+        sameSidePrice
+    else
+        na
+
+float targetPrice = na
+string targetType = "Neutral"
+string targetSource = "Awaiting"
+string targetTF = "H1"
+if bias == "bull"
+    float preferredTarget = f_preferOppositePool(true)
+    float fallbackTarget = math.max(high + structureDisplacement, close + atr)
+    targetPrice := not na(preferredTarget) ? preferredTarget : fallbackTarget
+    targetType := "Long Liquidity"
+    targetSource := not na(preferredTarget) ? "Opposite Pool" : "Structure Edge"
+else if bias == "bear"
+    float preferredTarget = f_preferOppositePool(false)
+    float fallbackTarget = math.min(low - structureDisplacement, close - atr)
+    targetPrice := not na(preferredTarget) ? preferredTarget : fallbackTarget
+    targetType := "Short Liquidity"
+    targetSource := not na(preferredTarget) ? "Opposite Pool" : "Structure Edge"
+
+string targetNote = na(targetPrice) ? "Awaiting" : str.format("{0} ({1}) @ {2}", targetType, targetSource, str.tostring(targetPrice, format.mintick))
+
+////////////////////////////////////////
+// Merged Context Label
+////////////////////////////////////////
+string mergedLabel = str.format("{0} | {1} | State:{2} | IDM:{3} | LIQ:{4} | Score:{5} ({6}) | {7}", bias, structureState, poiStateLabel, idmState, lastSweepType, str.tostring(confluenceScore, "##0"), confidenceBand, targetNote)
+var label mergedContextLabel = na
+if showMergedLabel
+    if budgetSafeLabels
+        if na(mergedContextLabel)
+            mergedContextLabel := label.new(math.max(0, bar_index - labelOffsetBars), high, mergedLabel, color=color.new(color.blue, 70), style=label.style_label_left, textcolor=color.white)
+        else
+            label.set_xy(mergedContextLabel, math.max(0, bar_index - labelOffsetBars), high)
+            label.set_text(mergedContextLabel, mergedLabel)
+    else
+        if not na(mergedContextLabel)
+            label.delete(mergedContextLabel)
+        mergedContextLabel := label.new(math.max(0, bar_index - labelOffsetBars), high, mergedLabel, color=color.new(color.blue, 70), style=label.style_label_left, textcolor=color.white)
+
+////////////////////////////////////////
+// Visuals
+////////////////////////////////////////
+plot(h4High, title="H4 High", color=color.new(color.fuchsia, 10), linewidth=1, style=plot.style_linebr)
+plot(h4Low, title="H4 Low", color=color.new(color.fuchsia, 40), linewidth=1, style=plot.style_linebr)
+plot(d1High, title="D1 High", color=color.new(color.orange, 50), linewidth=1, style=plot.style_linebr)
+plot(d1Low, title="D1 Low", color=color.new(color.orange, 70), linewidth=1, style=plot.style_linebr)
+plot(crtCe, title="CRT CE", color=color.new(color.teal, 0), linewidth=2, style=plot.style_linebr, editable=true)
+plot(crtOpenClose, title="CRT Open.Close", color=color.new(color.yellow, 0), linewidth=1, style=plot.style_linebr)
+plot(plotTargets ? targetPrice : na, title="Target Projection", color=color.new(color.lime, 0), linewidth=2)
+
+////////////////////////////////////////
+// Alert Conditions
+////////////////////////////////////////
+bool alertStructuralGate = isConfirmedBar
+bool alertTriggerGate = isConfirmedBar and tradeAllowedAfterIDM and not hardConflictSuppression
+bool liquidityAlertGate = isConfirmedBar and liquiditySweep
+bool idmAlertGate = isConfirmedBar and idmUnlocked
+
+alertcondition(bullishBOS and alertStructuralGate, title="Bullish BOS", message="Bullish BOS confirmed, bias -> bull.")
+alertcondition(bearishBOS and alertStructuralGate, title="Bearish BOS", message="Bearish BOS confirmed, bias -> bear.")
+alertcondition((chochBull or chochBear) and alertStructuralGate, title="CHOCH", message="Structure change (CHOCH) detected.")
+alertcondition(liquiditySweep and liquidityAlertGate, title="Liquidity Sweep", message="Liquidity sweep identified, IDM gate triggered.")
+alertcondition(idmUnlocked and idmAlertGate, title="IDM Gate", message="IDM gate unlocked (within window).")
+alertcondition(obValid and alertTriggerGate, title="Valid Order Block", message="Valid OB touched after sweep.")
+alertcondition((rbsFlip or sbrFlip) and alertTriggerGate, title="RBS/SBR Flip", message="Role flip detected.")
+alertcondition(confluenceScore >= 70 and poiArmed and alertTriggerGate, title="High Confluence", message="High confluence armed with MTF alignment.")
+alertcondition(poiTriggered and alertTriggerGate, title="POI Triggered", message="POI trigger confirmed after IDM and MTF gate.")
